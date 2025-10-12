@@ -1,0 +1,58 @@
+repos:
+  - repo: local
+    hooks:
+      - id: fmt
+        name: fmt
+        entry: cargo
+        args:
+          - --quiet
+          - fmt
+          - --
+          - --color
+          - never
+          - --quiet
+          - --files-with-diff
+        language: system
+        types: [file, rust]
+        stages: [pre-commit]
+      - id: check
+        name: check
+        entry: cargo
+        args:
+          - --quiet
+          - check
+          - --color
+          - never
+          - --tests
+        language: system
+        types: [file, rust]
+        pass_filenames: false
+        stages: [pre-commit]
+      - id: clippy-git
+        name: clippy-git
+        entry: cargo
+        args:
+          - clippy
+          - --tests
+          - --
+          - -D
+          - "clippy::pedantic"
+        language: system
+        types: [file, rust]
+        pass_filenames: false
+        stages: [pre-push]
+      - id: clippy-no-git
+        name: clippy-no-git
+        entry: cargo
+        args:
+          - clippy
+          - --no-default-features
+          - --features=no-git
+          - --tests
+          - --
+          - -D
+          - "clippy::pedantic"
+        language: system
+        types: [file, rust]
+        pass_filenames: false
+        stages: [pre-push]
