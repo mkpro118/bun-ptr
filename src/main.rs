@@ -15,8 +15,10 @@ compile_error!(
     "feature \"git\" and feature \"no-git\" cannot be enabled at the same time"
 );
 
+mod parse_flags;
 mod validate_dependencies;
 
+use parse_flags::{Flags, parse_flags};
 use validate_dependencies::validate_dependencies;
 
 #[macro_export]
@@ -40,4 +42,20 @@ fn main() {
         }
         die!()
     }
+
+    let args = std::env::args().skip(1);
+
+    let Flags {
+        bun_test_flags,
+        pathspecs,
+    } = match parse_flags(args) {
+        Ok(x) => x,
+        Err(e) => {
+            fatal_error!("{e:?}");
+            die!()
+        }
+    };
+
+    dbg!(bun_test_flags);
+    dbg!(pathspecs);
 }
