@@ -5,3 +5,11 @@ version = 4
 [[package]]
 name = "bun-ptr"
 version = "0.1.0"
+dependencies = [
+ "fnmatch",
+]
+
+[[package]]
+name = "fnmatch"
+version = "0.1.0"
+source = "git+https://github.com/mkpro118/fnmatch.git#ec8200e6442cfc52b4c33afc05ffc19f4c3f70f6"

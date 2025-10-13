@@ -6,4 +6,7 @@ edition = "2024"
 [features]
 default = ["git"]
 git = []
-no-git = []
+no-git = ["fnmatch"]
+
+[dependencies]
+fnmatch = { git = "https://github.com/mkpro118/fnmatch.git", optional = true }
