@@ -15,9 +15,11 @@ compile_error!(
     "feature \"git\" and feature \"no-git\" cannot be enabled at the same time"
 );
 
+mod collect_files;
 mod parse_flags;
 mod validate_dependencies;
 
+use collect_files::{get_all_test_files, get_files_from_pathspecs};
 use parse_flags::{Flags, parse_flags};
 use validate_dependencies::validate_dependencies;
 
@@ -56,6 +58,44 @@ fn main() {
         }
     };
 
+    let files = if pathspecs.is_empty() {
+        get_all_test_files()
+    } else {
+        match get_files_from_pathspecs(
+            &pathspecs.iter().map(String::as_str).collect::<Vec<_>>(),
+        ) {
+            Ok(files) => files,
+            Err(e) => {
+                fatal_error!("failed to collect test files.\nError: {e}");
+                die!();
+            }
+        }
+    };
+
+    if files.is_empty() {
+        if pathspecs.is_empty() {
+            fatal_error!("no test files found");
+        } else {
+            let mut pathspecs = pathspecs;
+            pathspecs.sort_unstable();
+            let pathspecs = pathspecs
+                .into_iter()
+                .map(|p| {
+                    if p.starts_with('-') {
+                        format!("'{p}' (not a known `bun` flag)")
+                    } else {
+                        format!("'{p}'")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            fatal_error!(
+                "No test files matches the given pathspec {pathspecs}"
+            );
+        }
+        die!();
+    }
+
     dbg!(bun_test_flags);
-    dbg!(pathspecs);
+    dbg!(files);
 }
