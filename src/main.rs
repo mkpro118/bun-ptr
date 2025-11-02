@@ -17,10 +17,13 @@ compile_error!(
 
 mod collect_files;
 mod parse_flags;
+mod raw;
+mod run_tests;
 mod validate_dependencies;
 
 use collect_files::{get_all_test_files, get_files_from_pathspecs};
 use parse_flags::{Flags, parse_flags};
+use run_tests::run_tests;
 use validate_dependencies::validate_dependencies;
 
 #[macro_export]
@@ -96,6 +99,5 @@ fn main() {
         die!();
     }
 
-    dbg!(bun_test_flags);
-    dbg!(files);
+    run_tests(&bun_test_flags, &files);
 }
