@@ -14,6 +14,7 @@
 //! #7: (X/Y) | 00:05 | filePath7
 //! ✓ X  ✗ Y  Z%
 
+use std::borrow::Cow;
 use std::convert;
 use std::ffi;
 use std::fmt;
@@ -33,6 +34,8 @@ const MIN_WIDTH_FOR_FILENAME: u16 = 48;
 
 /// The width of the progress bar itself (excluding brackets).
 const PROGRESS_BAR_WIDTH: usize = 20;
+/// Spinner frames for the worker animation.
+const SPINNER_FRAMES: [char; 4] = ['|', '/', '-', '\\'];
 
 /// ANSI escape codes for terminal control.
 mod ansi {
@@ -201,9 +204,11 @@ pub use unix_terminal::*;
 #[cfg(windows)]
 pub use windows_terminal::*;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestState {
-    Fail(run_tests::Reason),
+    Done,
+    Fail,
+    Idle,
     Running,
     Success,
 }
@@ -211,26 +216,58 @@ enum TestState {
 impl fmt::Display for TestState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TestState::Fail(..) => f.write_str("Fail"),
+            TestState::Done => f.write_str("Done"),
+            TestState::Fail => f.write_str("Fail"),
+            TestState::Idle => f.write_str("Idle"),
             TestState::Running => f.write_str("Running"),
             TestState::Success => f.write_str("Success"),
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct LineState {
-    paths: Vec<(ffi::OsString, TestState)>,
+    completed: usize,
+    current_path: Option<ffi::OsString>,
+    elapsed: time::Duration,
+    started_at: Option<time::Instant>,
+    state: TestState,
+}
+
+impl Default for LineState {
+    fn default() -> Self {
+        Self {
+            completed: 0,
+            current_path: None,
+            elapsed: time::Duration::from_secs(0),
+            started_at: None,
+            state: TestState::Idle,
+        }
+    }
+}
+
+impl LineState {
+    fn duration_for_display(&self) -> time::Duration {
+        match self.started_at {
+            Some(start) => self.elapsed + start.elapsed(),
+            None => self.elapsed,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct TUIRenderer<W: io::Write + fmt::Debug> {
+    completed: usize,
+    failures: usize,
+    frame_index: usize,
+    has_rendered: bool,
+    lines: Vec<LineState>,
     n_lines: usize,
     n_tests: usize,
-    lines: Vec<LineState>,
-
-    writer: W,
+    successes: usize,
     terminal_size: TerminalSize,
+    writer: W,
+    cursor_hidden: bool,
 }
 
 impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
@@ -241,58 +278,260 @@ impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
         terminal_size: TerminalSize,
     ) -> Self {
         Self {
+            completed: 0,
+            failures: 0,
+            frame_index: 0,
+            has_rendered: false,
+            lines: vec![LineState::default(); n_lines],
             n_lines,
             n_tests,
-            writer,
+            successes: 0,
             terminal_size,
-            lines: Vec::<LineState>::new(),
+            writer,
+            cursor_hidden: false,
         }
     }
 
-    fn render(&mut self) {
+    fn render_once(&mut self) -> bool {
+        self.ensure_cursor_hidden();
         self.reset_cursor();
         self.render_header();
         self.render_lines();
         self.render_footer();
-        self.writer.flush();
+        let _ = self.writer.flush();
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.all_tasks_complete()
     }
 
-    fn reset_cursor(&mut self) {
-        self.writer.write(b"");
+    fn finalize(&mut self) {
+        if self.cursor_hidden {
+            let _ = write!(self.writer, "{}", ansi::SHOW_CURSOR);
+            self.cursor_hidden = false;
+        }
+        let _ = self.writer.flush();
     }
 
-    fn render_header(&mut self) {
-        write!(self.writer, "Running {} tests", self.n_tests);
-    }
-
-    fn render_lines(&mut self) {
-        for (index, line) in self.lines.iter().enumerate() {
-            let width = (self.n_lines.ilog10() + 1) as usize;
-            write!(self.writer, "# {:>width$} ", index + 1);
+    fn ensure_cursor_hidden(&mut self) {
+        if !self.cursor_hidden {
+            let _ = write!(self.writer, "{}", ansi::HIDE_CURSOR);
+            self.cursor_hidden = true;
         }
     }
 
-    fn render_footer(&self) {}
+    fn reset_cursor(&mut self) {
+        if !self.has_rendered {
+            self.has_rendered = true;
+            return;
+        }
+        let total_lines = self.total_lines();
+        let _ = write!(self.writer, "\x1b[{total_lines}F");
+    }
+
+    fn render_header(&mut self) {
+        let message = format!(
+            "Running {} test files across {} threads",
+            self.n_tests, self.n_lines
+        );
+        self.write_line(&message);
+    }
+
+    fn render_lines(&mut self) {
+        if self.lines.is_empty() {
+            self.write_line("No active workers");
+            return;
+        }
+
+        let width = self.index_width();
+
+        for index in 0..self.lines.len() {
+            let line_message = {
+                let line = &self.lines[index];
+                let duration =
+                    Self::format_duration(line.duration_for_display());
+                let activity = self.activity_symbol(line.state);
+                let prefix = format!(
+                    "{activity} #{:>width$}: ({}/{}) | {} | {:<7} | ",
+                    index + 1,
+                    line.completed,
+                    self.n_tests,
+                    duration,
+                    line.state,
+                    width = width
+                );
+
+                let prefix_columns = prefix.chars().count();
+                let path_segment = match line.current_path.as_ref() {
+                    Some(path) => self.truncate_path(path, prefix_columns),
+                    None => "-".to_string(),
+                };
+
+                format!("{prefix}{path_segment}")
+            };
+            self.write_line(&line_message);
+        }
+    }
+
+    fn render_footer(&mut self) {
+        let progress = self.progress_ratio();
+        let filled = ((progress * PROGRESS_BAR_WIDTH as f64).round() as usize)
+            .min(PROGRESS_BAR_WIDTH);
+        let bar = format!(
+            "[{}{}]",
+            "=".repeat(filled),
+            " ".repeat(PROGRESS_BAR_WIDTH - filled)
+        );
+        let percent = (progress * 100.0).round() as u8;
+        let summary = format!(
+            "{bar} + {}  - {}  {percent:>3}%",
+            self.successes, self.failures
+        );
+        self.write_line(&summary);
+    }
 
     fn update_line(
         &mut self,
         line_index: usize,
-        state: (&ffi::OsStr, TestState),
+        path: Option<&ffi::OsStr>,
+        state: TestState,
     ) {
-        self.lines[line_index]
-            .paths
-            .push((state.0.to_os_string(), state.1));
-    }
-
-    fn start_render_loop(&mut self) {
-        let interval = time::Duration::from_millis(100);
-        while !self.all_tasks_complete() {
-            self.render();
-            thread::sleep(interval);
+        if let Some(line) = self.lines.get_mut(line_index) {
+            match state {
+                TestState::Running => {
+                    line.state = TestState::Running;
+                    line.current_path = path.map(ffi::OsStr::to_os_string);
+                    if line.started_at.is_none() {
+                        line.started_at = Some(time::Instant::now());
+                    }
+                }
+                TestState::Success | TestState::Fail => {
+                    line.state = state;
+                    if let Some(path) = path {
+                        line.current_path = Some(path.to_os_string());
+                    }
+                    line.completed = line.completed.saturating_add(1);
+                    self.completed = self.completed.saturating_add(1);
+                    match state {
+                        TestState::Success => {
+                            self.successes = self.successes.saturating_add(1);
+                        }
+                        TestState::Fail => {
+                            self.failures = self.failures.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+                TestState::Done => {
+                    line.state = TestState::Done;
+                    line.current_path = None;
+                    if let Some(start) = line.started_at.take() {
+                        line.elapsed += start.elapsed();
+                    }
+                }
+                TestState::Idle => {
+                    line.state = TestState::Idle;
+                    line.current_path = None;
+                }
+            }
         }
     }
+
+    fn truncate_path(
+        &self,
+        path: &ffi::OsStr,
+        prefix_columns: usize,
+    ) -> String {
+        if self.terminal_size.cols < MIN_WIDTH_FOR_FILENAME {
+            return String::new();
+        }
+
+        let total_cols = usize::from(self.terminal_size.cols);
+        if total_cols <= prefix_columns {
+            return String::new();
+        }
+
+        let max_width = total_cols - prefix_columns;
+        if max_width == 0 {
+            return String::new();
+        }
+
+        let display = path.to_string_lossy().into_owned();
+        let chars: Vec<char> = display.chars().collect();
+        if chars.len() <= max_width {
+            return display;
+        }
+
+        if max_width <= 3 {
+            return chars[chars.len() - max_width..].iter().collect();
+        }
+
+        let mut output = String::from("...");
+        output.extend(chars[chars.len() - (max_width - 3)..].iter());
+        output
+    }
+
+    fn write_line(&mut self, content: &str) {
+        let clipped = self.clip_to_terminal(content);
+        let _ = write!(self.writer, "{}{}\n", ansi::CLEAR_LINE, clipped);
+    }
+
+    fn format_duration(duration: time::Duration) -> String {
+        let total_seconds = duration.as_secs();
+        let minutes = total_seconds / 60;
+        let seconds = total_seconds % 60;
+        format!("{minutes:02}:{seconds:02}")
+    }
+
+    fn progress_ratio(&self) -> f64 {
+        if self.n_tests == 0 {
+            1.0
+        } else {
+            let completed = self.completed.min(self.n_tests);
+            completed as f64 / self.n_tests as f64
+        }
+    }
+
+    fn index_width(&self) -> usize {
+        let count = self.lines.len();
+        if count <= 1 { 1 } else { (count.ilog10() + 1) as usize }
+    }
+
+    fn total_lines(&self) -> usize {
+        // Header + footer + worker lines
+        2 + self.lines.len()
+    }
+
     fn all_tasks_complete(&self) -> bool {
-        unimplemented!()
+        self.completed >= self.n_tests
+    }
+
+    fn clip_to_terminal<'a>(&self, content: &'a str) -> Cow<'a, str> {
+        let max_cols = usize::from(self.terminal_size.cols);
+        if max_cols == 0 {
+            return Cow::Borrowed("");
+        }
+        let mut columns = 0;
+        for (idx, _ch) in content.char_indices() {
+            if columns == max_cols {
+                return Cow::Owned(content[..idx].to_string());
+            }
+            columns += 1;
+        }
+        Cow::Borrowed(content)
+    }
+
+    fn activity_symbol(&self, state: TestState) -> char {
+        match state {
+            TestState::Running => self.spinner_symbol(),
+            TestState::Done => '=',
+            TestState::Success => '+',
+            TestState::Fail => '-',
+            TestState::Idle => '.',
+        }
+    }
+
+    fn spinner_symbol(&self) -> char {
+        let index = self.frame_index % SPINNER_FRAMES.len();
+        SPINNER_FRAMES[index]
     }
 }
 
@@ -308,23 +547,23 @@ where
     let terminal_size = get_terminal_size().unwrap_or_default();
     let terminal_rows: usize = terminal_size.rows.into();
 
-    // 1 line for header, 1 line for footer, `available = n_rows - 2`
-    let available_terminal_rows = run_tests::MAX_THREADS.min(terminal_rows) - 2;
-
-    if (available_terminal_rows as i32) < 0 {
+    // 1 line for header, 1 line for footer
+    let usable_rows = terminal_rows.saturating_sub(2);
+    if usable_rows == 0 {
         raw::run_tests_raw(bun_test_flags, paths);
         return;
     }
 
-    let n_lines = available_terminal_rows;
-
-    let paths = paths
+    let collected_paths = paths
         .iter()
         .map(|path| convert::Into::<ffi::OsString>::into(path.as_ref()))
         .collect::<Vec<_>>();
 
-    let n_paths = paths.len();
-    let paths = sync::Arc::new(sync::Mutex::new(paths));
+    let n_paths = collected_paths.len();
+    let n_lines = usable_rows
+        .min(run_tests::MAX_THREADS)
+        .min(std::cmp::max(n_paths, 1));
+    let paths = sync::Arc::new(sync::Mutex::new(collected_paths));
 
     let tui = TUIRenderer::new(n_lines, n_paths, io::stdout(), terminal_size);
     let tui = sync::Arc::new(sync::Mutex::new(tui));
@@ -338,11 +577,11 @@ where
     let (senders, receiver) =
         mpsc::channel::<(ffi::OsString, run_tests::TestOutput)>();
 
-    let error_handler_thread = std::thread::spawn(move || {
+    let error_handler_thread = thread::spawn(move || {
         let mut errors = Vec::<run_tests::TestError>::new();
         for (file, failure) in receiver {
             let (reason, details) = failure.map_or_else(
-                |x| handle_process_failure(&x),
+                |err| handle_process_failure(&err),
                 handle_test_failure,
             );
 
@@ -352,36 +591,54 @@ where
         errors
     });
 
-    let render_tui = tui.clone();
-    let render_handler_thread = std::thread::spawn(move || {
-        let mut tui = match render_tui.lock() {
-            Ok(tui) => tui,
-            Err(guard) => {
-                render_tui.clear_poison();
-                guard.into_inner()
-            }
-        };
-        tui.start_render_loop();
-    });
-
     let mut handles = Vec::<thread::JoinHandle<()>>::with_capacity(n_lines);
     for index in 0..n_lines {
         let flags = bun_test_flags.clone();
         let senders = senders.clone();
         let paths = paths.clone();
-        let handle = std::thread::spawn(move || {
-            let file = match paths.lock() {
-                Ok(mut files) => files.pop(),
-                Err(guard) => {
-                    paths.clear_poison();
-                    guard.into_inner().pop()
-                }
-            };
-            while let Some(ref file) = file {
-                let result = run_tests::run_bun_test(&flags, file);
+        let tui = tui.clone();
+        let handle = thread::spawn(move || {
+            loop {
+                let file = {
+                    let mut files = lock_mutex(paths.as_ref());
+                    files.pop()
+                };
 
-                if result.as_ref().is_ok_and(|output| output.status.success()) {
-                    test_ok();
+                let Some(file) = file else {
+                    let mut renderer = lock_mutex(tui.as_ref());
+                    renderer.update_line(index, None, TestState::Done);
+                    break;
+                };
+
+                {
+                    let mut renderer = lock_mutex(tui.as_ref());
+                    renderer.update_line(
+                        index,
+                        Some(file.as_os_str()),
+                        TestState::Running,
+                    );
+                }
+
+                let result = run_tests::run_bun_test(&flags, &file);
+
+                let status_success =
+                    result.as_ref().is_ok_and(|output| output.status.success());
+
+                let new_state = if status_success {
+                    TestState::Success
+                } else {
+                    TestState::Fail
+                };
+                {
+                    let mut renderer = lock_mutex(tui.as_ref());
+                    renderer.update_line(
+                        index,
+                        Some(file.as_os_str()),
+                        new_state,
+                    );
+                }
+
+                if status_success {
                     continue;
                 }
 
@@ -392,6 +649,18 @@ where
             }
         });
         handles.push(handle);
+    }
+
+    let render_interval = time::Duration::from_millis(100);
+    loop {
+        let mut renderer = lock_mutex(tui.as_ref());
+        let done = renderer.render_once();
+        if done {
+            renderer.finalize();
+            break;
+        }
+        drop(renderer);
+        thread::sleep(render_interval);
     }
 
     for handle in handles {
@@ -411,60 +680,47 @@ where
         }
     };
 
-    if let Err(err) = render_handler_thread.join() {
-        crate::fatal_error!("Failed to stop render thread:\n{err:?}");
-        crate::die!();
-    }
-
     run_tests::summarize(&errors);
 }
 
-/// Handles the output of a failed test process.
-///
-/// This function parses the stderr of the process to determine the reason for
-/// the failure and to extract detailed error messages.
+fn lock_mutex<T>(mutex: &sync::Mutex<T>) -> sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            mutex.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
 fn handle_test_failure(output: process::Output) -> (run_tests::Reason, String) {
     use run_tests::Reason::{TestError, TestFailure};
     let process::Output { stderr, .. } = output;
     let test_output = String::from_utf8_lossy(&stderr);
 
     let has_error = test_output.contains(run_tests::BUN_TEST_ERROR_STRING);
-
-    let reason = if has_error {
-        test_error();
-        TestError
-    } else {
-        test_fail();
-        TestFailure
-    };
+    let reason = if has_error { TestError } else { TestFailure };
 
     let errors = run_tests::find_errors(&test_output);
     let failures = run_tests::find_failures(&test_output);
-    let details = [errors, failures].join("\n").trim().to_owned();
+    let details = [errors, failures]
+        .into_iter()
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
 
     (reason, details)
 }
 
-/// Handles an I/O error that occurred while trying to run a test.
-pub fn handle_process_failure(
-    err: &std::io::Error,
-) -> (run_tests::Reason, String) {
+fn handle_process_failure(err: &io::Error) -> (run_tests::Reason, String) {
     const MESSAGE: &str =
         "An unexpected error occurred while trying to run the test";
-    test_error();
 
     let message = format!(
         "{MESSAGE}\nOS Error Code: {}\n{}",
         err.raw_os_error()
-            .map_or("n/a".to_string(), |x| x.to_string()),
+            .map_or_else(|| "n/a".to_string(), |x| x.to_string()),
         err.kind(),
     );
     (run_tests::Reason::ProcessError, message)
 }
-
-/// Prints an 'E' to stderr to indicate a test error.
-#[rustfmt::skip] #[inline] fn test_error() { todo!() }
-/// Prints an 'F' to stderr to indicate a test failure.
-#[rustfmt::skip] #[inline] fn test_fail() { todo!() }
-/// Prints a '.' to stderr to indicate a passing test.
-#[rustfmt::skip] #[inline] fn test_ok() { todo!() }

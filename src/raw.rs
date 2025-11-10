@@ -105,7 +105,9 @@ where
 ///
 /// This function parses the stderr of the process to determine the reason for
 /// the failure and to extract detailed error messages.
-fn handle_test_failure(output: process::Output) -> (run_tests::Reason, String) {
+pub(crate) fn handle_test_failure(
+    output: process::Output,
+) -> (run_tests::Reason, String) {
     use run_tests::Reason::{TestError, TestFailure};
     let process::Output { stderr, .. } = output;
     let test_output = String::from_utf8_lossy(&stderr);
@@ -145,11 +147,11 @@ pub fn handle_process_failure(
 }
 
 /// Prints an 'E' to stderr to indicate a test error.
-#[rustfmt::skip] #[inline] fn test_error() { eprint!("E"); }
+#[rustfmt::skip] #[inline] pub(crate) fn test_error() { eprint!("E"); }
 /// Prints an 'F' to stderr to indicate a test failure.
-#[rustfmt::skip] #[inline] fn test_fail() { eprint!("F"); }
+#[rustfmt::skip] #[inline] pub(crate) fn test_fail() { eprint!("F"); }
 /// Prints a '.' to stderr to indicate a passing test.
-#[rustfmt::skip] #[inline] fn test_ok() { eprint!("."); }
+#[rustfmt::skip] #[inline] pub(crate) fn test_ok() { eprint!("."); }
 
 #[cfg(test)]
 mod tests {
