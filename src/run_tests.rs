@@ -6,6 +6,7 @@ use std::path;
 use std::process;
 
 use crate::raw;
+use crate::tui;
 
 /// The maximum number of threads to use for running tests.
 pub const MAX_THREADS: usize = 12;
@@ -66,7 +67,13 @@ where
         .map(|x| ffi::OsString::from(x.as_ref()))
         .collect();
 
-    raw::run_tests_raw(&bun_test_flags, paths);
+    let runner = if tui::is_stdout_a_tty() {
+        tui::run_tests_tui::<P, ffi::OsString>
+    } else {
+        raw::run_tests_raw::<P, ffi::OsString>
+    };
+
+    runner(&bun_test_flags, paths);
 }
 
 /// The result of a single test file run.

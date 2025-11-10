@@ -19,6 +19,7 @@ mod collect_files;
 mod parse_flags;
 mod raw;
 mod run_tests;
+mod tui;
 mod validate_dependencies;
 
 use collect_files::{get_all_test_files, get_files_from_pathspecs};
