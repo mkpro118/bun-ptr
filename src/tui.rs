@@ -373,13 +373,22 @@ impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
 
     fn render_footer(&mut self) {
         let progress = self.progress_ratio();
+
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss
+        )]
         let filled = ((progress * PROGRESS_BAR_WIDTH as f64).round() as usize)
             .min(PROGRESS_BAR_WIDTH);
+
         let bar = format!(
             "[{}{}]",
             "=".repeat(filled),
             " ".repeat(PROGRESS_BAR_WIDTH - filled)
         );
+
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let percent = (progress * 100.0).round() as u8;
         let summary = format!(
             "{bar} + {}  - {}  {percent:>3}%",
@@ -471,7 +480,7 @@ impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
 
     fn write_line(&mut self, content: &str) {
         let clipped = self.clip_to_terminal(content);
-        let _ = write!(self.writer, "{}{}\n", ansi::CLEAR_LINE, clipped);
+        let _ = writeln!(self.writer, "{}{}", ansi::CLEAR_LINE, clipped);
     }
 
     fn format_duration(duration: time::Duration) -> String {
@@ -481,6 +490,7 @@ impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
         format!("{minutes:02}:{seconds:02}")
     }
 
+    #[expect(clippy::cast_precision_loss)]
     fn progress_ratio(&self) -> f64 {
         if self.n_tests == 0 {
             1.0
@@ -509,12 +519,10 @@ impl<W: io::Write + fmt::Debug> TUIRenderer<W> {
         if max_cols == 0 {
             return Cow::Borrowed("");
         }
-        let mut columns = 0;
-        for (idx, _ch) in content.char_indices() {
+        for (columns, (idx, ..)) in content.char_indices().enumerate() {
             if columns == max_cols {
                 return Cow::Owned(content[..idx].to_string());
             }
-            columns += 1;
         }
         Cow::Borrowed(content)
     }
