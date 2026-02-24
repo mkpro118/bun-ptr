@@ -194,10 +194,11 @@ mod get_files {
 
         // Otherwise, fall back to a substring search over all test files in the
         // repo.
-        if collected.is_empty() {
-            collected = get_all_test_files();
+        if !collected.is_empty() {
+            return Ok(finalize_paths!(cwd, collected));
         }
 
+        let collected = get_all_test_files();
         let collected = collected.into_iter().filter_map(|file| {
             pathspecs
                 .iter()
